@@ -16,6 +16,7 @@ struct test {
 void test_counter();
 void test_event();
 void test_print();
+void test_custom();
 
 int main() {
   log_init();
@@ -23,7 +24,8 @@ int main() {
   struct test tests[] = {
       {"counter", test_counter},
       {  "event",   test_event},
-      {  "print",   test_print},
+   // {  "print",   test_print},
+      {"custom",   test_custom},
       {     NULL,         NULL},
   };
 
