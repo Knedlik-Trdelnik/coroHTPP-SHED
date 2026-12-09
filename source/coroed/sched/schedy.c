@@ -1,15 +1,20 @@
 #include "schedy.h"
 
 #include <assert.h>
+#include <math.h>
 #include <sched.h>
+#include <stdatomic.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "coroed/api/task.h"
+#include "coroed/core/queue.h"
 #include "coroed/core/relax.h"
 #include "coroed/core/spinlock.h"
 #include "kthread.h"
@@ -33,6 +38,8 @@ enum {
    * конкуренции на спинлоках файберов.
    */
   SCHED_NEXT_MAX_ATTEMPTS = (size_t)(16),
+
+  SCHED_PRIORITY_LEVELS = (size_t)(7),
 };
 
 /**
@@ -68,7 +75,11 @@ struct task {
 
     /** Отработала и может быть переиспользования. */
     UTHREAD_ZOMBIE,
+
+    YIELDED,
   } state;  // Текущее состояние задачи
+
+  size_t priority; //приоритет задачи текущий
 
   /**
    * Защищает поля структуры от неупорядоченного доступа.
@@ -109,9 +120,11 @@ struct worker {
   } statistics;       // Локальная статистика работяги
 };
 
-static struct spinlock tasks_lock;              // Защищает список задач
-static size_t next_task_index = 0;              // Для планирования round-robin
-static struct task tasks[SCHED_THREADS_LIMIT];  // Список всех задач
+//static struct spinlock tasks_lock;  // Защищает список задач теперь у каждой очереди свой спин-лок
+// static size_t next_task_index = 0;              // Для планирования round-robin
+static struct task tasks_pool[SCHED_THREADS_LIMIT];  // Список всех задач ой... костыль...
+static task_queue
+    tasks[SCHED_PRIORITY_LEVELS];  // сколько буквально по очереди на каждый уровень приоритета
 
 // Hint: для реализации более сложных схем управления, вам
 //       вам могут понадобиться связаные списки (`core/list.h`).
@@ -141,10 +154,18 @@ void sched_worker_init(struct worker* worker, size_t index) {
 }
 
 void sched_init() {
-  spinlock_init(&tasks_lock);
-  for (size_t i = 0; i < SCHED_THREADS_LIMIT; ++i) {
-    sched_task_init(&tasks[i]);
+  //spinlock_init(&tasks_lock);
+  for (size_t i = 0; i < SCHED_PRIORITY_LEVELS; ++i) {
+    init_queue(&tasks[i]);
   }
+  for (size_t i = 0; i < SCHED_THREADS_LIMIT; ++i) {
+    sched_task_init(&tasks_pool[i]);
+  }
+  /*
+  for (size_t i = 0; i < SCHED_THREADS_LIMIT; ++i) {
+    push(&tasks[SCHED_PRIORITY_LEVELS-1], &tasks_pool[i]);
+  }
+   */
   for (size_t i = 0; i < SCHED_WORKERS_COUNT; ++i) {
     kthread_ids[i] = 0;
     sched_worker_init(&workers[i], i);
@@ -159,6 +180,7 @@ void sched_switch_to_scheduler(struct task* task) {
   struct uthread* sched = &task->worker->sched_thread;
   task->worker = NULL;
   uthread_switch(task->thread, sched);
+
 }
 
 /**
@@ -231,26 +253,41 @@ struct task* sched_acquire_next() {
   // так как какие-то `task->lock` могли быть отпущены.
 
   for (size_t attempt = 0; attempt < SCHED_NEXT_MAX_ATTEMPTS; ++attempt) {
-    spinlock_lock(&tasks_lock);  // Защитим `next_task_index`
+    //spinlock_lock(&tasks_lock);  // Защитим `next_task_index`
 
     for (size_t i = 0; i < SCHED_THREADS_LIMIT; ++i) {
-      struct task* task = &tasks[next_task_index];
-      if (!spinlock_try_lock(&task->lock)) {
-        continue;
+      struct task* task = NULL;
+      for (size_t j = 0; j < SCHED_PRIORITY_LEVELS; j++) {
+          task = pop(&tasks[j]);
+          if (task == NULL) {
+            continue;
+          }
+          if (!spinlock_try_lock(&task->lock)) {
+            push(&tasks[j], task);
+            continue;
+          }
+          if (task->thread != NULL && task->state == UTHREAD_RUNNABLE) {
+            //spinlock_unlock(&tasks_lock);
+            return task;
+          }
+        spinlock_unlock(&task->lock);
       }
 
+      // TODO: here i need to write
+      //
+
+      // struct task* task = &tasks[next_task_index];
+
+      /*
       // Планирование round-robin
       next_task_index = (next_task_index + 1) % SCHED_THREADS_LIMIT;
+       */
 
-      if (task->thread != NULL && task->state == UTHREAD_RUNNABLE) {
-        spinlock_unlock(&tasks_lock);
-        return task;
-      }
 
-      spinlock_unlock(&task->lock);
+
     }
 
-    spinlock_unlock(&tasks_lock);
+    //spinlock_unlock(&tasks_lock);
     SPINLOOP(2 * attempt);
   }
 
@@ -262,10 +299,13 @@ void sched_release(struct task* task) {
   if (task->state == UTHREAD_FINISHED) {
     // Отправляем задачу на кладбище, а могли бы
     // еще, например, разблокировать зависимые задачи.
+    task->state = SCHED_PRIORITY_LEVELS - 1;
     uthread_reset(task->thread);
     task->state = UTHREAD_ZOMBIE;
   } else if (task->state == UTHREAD_RUNNING) {
     task->state = UTHREAD_RUNNABLE;
+    int success = push(&tasks[task->priority], task);
+    assert(success && "Ready queue is full");
   } else /* if (task->state == UTHREAD_BLOCKED) */ {
     assert(false && "Not implemented");
   }
@@ -278,8 +318,15 @@ void sched_release(struct task* task) {
 void sched_finish(struct task* task) {
   task->state = UTHREAD_FINISHED;
 }
+// TODO: add here  (in shed_switch) something with feedback
 
 void task_yield(struct task* caller) {
+  //caller->state = YIELDED;
+  if (caller->priority > 0) {
+      caller->priority--;
+  }
+  //push(&tasks[caller->priority], caller); //no-no-no mr RUINA
+
   sched_switch_to_scheduler(caller);
 }
 
@@ -296,7 +343,7 @@ task_t task_submit(struct task* caller, uthread_routine entry, void* argument) {
 
 task_t sched_try_submit(void (*entry)(), void* argument) {
   for (size_t i = 0; i < SCHED_THREADS_LIMIT; ++i) {
-    struct task* task = &tasks[i];
+    struct task* task = &tasks_pool[i];
 
     if (!spinlock_try_lock(&task->lock)) {
       continue;
@@ -331,6 +378,8 @@ task_t sched_submit(void (*entry)(), void* argument) {
   for (size_t attempt = 0; attempt < SCHED_NEXT_MAX_ATTEMPTS; ++attempt) {
     task_t handle = sched_try_submit(entry, argument);
     if (handle.task != NULL) {
+      int success = push(&tasks[SCHED_PRIORITY_LEVELS-1], handle.task);
+      assert(success && "Ready queue is full");
       return handle;
     }
     SPINLOOP(2 * attempt);
@@ -379,7 +428,7 @@ void sched_print_statistics() {
 
 void sched_destroy() {
   for (size_t i = 0; i < SCHED_THREADS_LIMIT; ++i) {
-    struct task* task = &tasks[i];
+    struct task* task = &tasks_pool[i];
     spinlock_lock(&task->lock);
     if (task->thread != NULL) {
       uthread_free(task->thread);

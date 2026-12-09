@@ -19,12 +19,13 @@ void test_print();
 void test_custom();
 
 int main() {
+  printf("Begin...\n");
   log_init();
 
   struct test tests[] = {
       {"counter", test_counter},
       {  "event",   test_event},
-   // {  "print",   test_print},
+    {  "print",   test_print},
       {"custom",   test_custom},
       {     NULL,         NULL},
   };

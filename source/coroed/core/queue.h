@@ -1,6 +1,7 @@
 #pragma once
 
 #include "coroed/core/spinlock.h"
+//Должен совпадать с SCHED_THREADS_LIMIT
 #define FIBERS_LIMIT 512
 #define PRIORITY_CNT 3
 
@@ -17,7 +18,7 @@ int is_empty(task_queue* queue);
 
 struct task* peek(task_queue* queue);
 
-int pop(task_queue* queue);
+struct task* pop(task_queue* queue);
 
 int push(task_queue* queue, struct task* task);
 

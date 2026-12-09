@@ -25,18 +25,21 @@ int push(task_queue* queue, struct task* task) {
   return 15;
 }
 
-int pop(task_queue* queue) {
-  spinlock_lock(&queue->lock);
-  if (queue->size == 0) {
-    spinlock_unlock(&queue->lock);
-    return 0;
-  }
+struct task* pop(task_queue* queue) {
+    spinlock_lock(&queue->lock);
 
-  queue->head++;
-  queue->head = queue->head % FIBERS_LIMIT;
-  queue->size--;
-  spinlock_unlock(&queue->lock);
-  return 17;
+    if (queue->size == 0) {
+        spinlock_unlock(&queue->lock);
+        return NULL;
+    }
+
+    struct task* t = queue->cycle_queue[queue->head];
+    queue->cycle_queue[queue->head] = NULL;
+    queue->head = (queue->head + 1) % FIBERS_LIMIT;
+    queue->size--;
+
+    spinlock_unlock(&queue->lock);
+    return t;
 }
 
 struct task* peek(task_queue* queue) {
@@ -51,9 +54,8 @@ struct task* peek(task_queue* queue) {
 }
 
 void init_queue(task_queue* queue) {
-  spinlock_lock(&queue->lock);
+  spinlock_init(&queue->lock);
   queue->size = 0;
   queue->head = 0;
   queue->tail = 0;
-  spinlock_unlock(&queue->lock);
 }
