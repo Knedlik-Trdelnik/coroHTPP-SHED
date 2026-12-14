@@ -139,6 +139,7 @@ void sched_task_init(struct task* task) {
   task->thread = NULL;
   task->worker = NULL;
   task->state = UTHREAD_ZOMBIE;
+  task->priority = SCHED_PRIORITY_LEVELS - 1;
   spinlock_init(&task->lock);
 }
 
@@ -227,7 +228,22 @@ int sched_loop(void* argument) {
   for (;;) {
     struct task* task = sched_acquire_next();
     if (task == NULL) {
-      break;
+        /*
+            fprintf(stderr, "Worker %zu: queue empty\n", worker->index);
+        struct timespec delay = {
+            .tv_sec = 0,
+            .tv_nsec =  1000 * 1000 // 1 mc
+        };
+
+        nanosleep(&delay, NULL);
+
+        continue;
+        *///Тут гениальная ошибка -    tasks_wait();
+// если потоки будут засыпаеть, ТО ОНИ НИКОГДА не дождутся до wait - ос хочет их смерти, что и делает фреймворк
+// выхода 2 - научится пересоздавать потоки - мб дорого
+// другой - научится давать потокам статусы и общаться между ними. Если все потоки - ждуны то тогда закрываем лавочку....только как это проверять...
+//
+        break;
     }
 
     sched_switch_to(worker, task);
@@ -379,6 +395,7 @@ task_t sched_submit(void (*entry)(), void* argument) {
     task_t handle = sched_try_submit(entry, argument);
     if (handle.task != NULL) {
       int success = push(&tasks[SCHED_PRIORITY_LEVELS-1], handle.task);
+      //printf("ADDED A TASK TO QUEUE!\n");
       assert(success && "Ready queue is full");
       return handle;
     }

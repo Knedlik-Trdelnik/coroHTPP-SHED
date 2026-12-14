@@ -8,6 +8,9 @@
 
 #include "coroed/api/log.h"
 
+
+//TODO: Read about semaphores readers-writes problem and sema
+// mojo посмтреть
 struct test {
   const char* name;
   void (*rountine)();
@@ -25,7 +28,7 @@ int main() {
   struct test tests[] = {
       {"counter", test_counter},
       {  "event",   test_event},
-    {  "print",   test_print},
+      {  "print",   test_print},
       {"custom",   test_custom},
       {     NULL,         NULL},
   };
