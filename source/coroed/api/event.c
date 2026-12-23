@@ -1,26 +1,40 @@
 #include "event.h"
 
+#include <assert.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stddef.h>
 
-#include "task.h"
+#include "coroed/core/spinlock.h"
+#include "coroed/sched/schedy.h"
 
 void event_init(struct event* event) {
   atomic_store(&event->is_fired, false);
+  event->waiter = NULL;
+  spinlock_init(&event->lock);
 }
 
 void event_wait(struct task* caller, struct event* event) {
-  // Заметим, что текущая реализация является блокирующей,
-  // что может приводить к дедлокам при использовании некоторых
-  // алгоритмов планирования (например, FIFO). Для решения этой
-  // проблемы следует "парковать" файбер в планировщике, отправляя
-  // его в а-ля BLOCKED состояние.
-
-  while (!atomic_load(&event->is_fired)) {
-    task_yield(caller);
+  spinlock_lock(&event->lock);
+  if (atomic_load(&event->is_fired)) {
+    spinlock_unlock(&event->lock);
+    return;
   }
+  assert(event->waiter == NULL);
+  event->waiter = caller;
+  sched_park(caller);
+  spinlock_unlock(&event->lock);
+  sched_switch_to_scheduler(caller);
 }
 
 void event_fire(struct event* event) {
+  spinlock_lock(&event->lock);
   atomic_store(&event->is_fired, true);
+  struct task* waiter = event->waiter;
+  event->waiter = NULL;
+  spinlock_unlock(&event->lock);
+
+  if (waiter != NULL) {
+    sched_wake(waiter);
+  }
 }

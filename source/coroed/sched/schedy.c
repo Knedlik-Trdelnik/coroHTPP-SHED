@@ -20,6 +20,8 @@
 #include "kthread.h"
 #include "uthread.h"
 
+static atomic_int_least64_t good_workers_cnt = 0;
+
 enum {
   /**
    * Максимальное количество файберов, которое может
@@ -77,9 +79,11 @@ struct task {
     UTHREAD_ZOMBIE,
 
     YIELDED,
+
+    UTHREAD_BLOCKED,
   } state;  // Текущее состояние задачи
 
-  size_t priority; //приоритет задачи текущий
+  size_t priority;  // приоритет задачи текущий
 
   /**
    * Защищает поля структуры от неупорядоченного доступа.
@@ -120,8 +124,9 @@ struct worker {
   } statistics;       // Локальная статистика работяги
 };
 
-//static struct spinlock tasks_lock;  // Защищает список задач теперь у каждой очереди свой спин-лок
-// static size_t next_task_index = 0;              // Для планирования round-robin
+// static struct spinlock tasks_lock;  // Защищает список задач теперь у каждой очереди свой
+// спин-лок
+//  static size_t next_task_index = 0;              // Для планирования round-robin
 static struct task tasks_pool[SCHED_THREADS_LIMIT];  // Список всех задач ой... костыль...
 static task_queue
     tasks[SCHED_PRIORITY_LEVELS];  // сколько буквально по очереди на каждый уровень приоритета
@@ -155,7 +160,7 @@ void sched_worker_init(struct worker* worker, size_t index) {
 }
 
 void sched_init() {
-  //spinlock_init(&tasks_lock);
+  // spinlock_init(&tasks_lock);
   for (size_t i = 0; i < SCHED_PRIORITY_LEVELS; ++i) {
     init_queue(&tasks[i]);
   }
@@ -181,7 +186,6 @@ void sched_switch_to_scheduler(struct task* task) {
   struct uthread* sched = &task->worker->sched_thread;
   task->worker = NULL;
   uthread_switch(task->thread, sched);
-
 }
 
 /**
@@ -228,22 +232,25 @@ int sched_loop(void* argument) {
   for (;;) {
     struct task* task = sched_acquire_next();
     if (task == NULL) {
-        /*
-            fprintf(stderr, "Worker %zu: queue empty\n", worker->index);
-        struct timespec delay = {
-            .tv_sec = 0,
-            .tv_nsec =  1000 * 1000 // 1 mc
-        };
+      /*
+          fprintf(stderr, "Worker %zu: queue empty\n", worker->index);
+      struct timespec delay = {
+          .tv_sec = 0,
+          .tv_nsec =  1000 * 1000 // 1 mc
+      };
 
-        nanosleep(&delay, NULL);
+      nanosleep(&delay, NULL);
 
-        continue;
-        *///Тут гениальная ошибка -    tasks_wait();
-// если потоки будут засыпаеть, ТО ОНИ НИКОГДА не дождутся до wait - ос хочет их смерти, что и делает фреймворк
-// выхода 2 - научится пересоздавать потоки - мб дорого
-// другой - научится давать потокам статусы и общаться между ними. Если все потоки - ждуны то тогда закрываем лавочку....только как это проверять...
-//
+      continue;
+      *///Тут гениальная ошибка -    tasks_wait();
+      // если потоки будут засыпаеть, ТО ОНИ НИКОГДА не дождутся до wait - ос хочет их смерти, что и
+      // делает фреймворк выхода 2 - научится пересоздавать потоки - мб дорого другой - научится
+      // давать потокам статусы и общаться между ними. Если все потоки - ждуны то тогда закрываем
+      // лавочку....только как это проверять...
+      if (atomic_load(&good_workers_cnt) == 0) {
         break;
+      }
+      continue;
     }
 
     sched_switch_to(worker, task);
@@ -269,23 +276,23 @@ struct task* sched_acquire_next() {
   // так как какие-то `task->lock` могли быть отпущены.
 
   for (size_t attempt = 0; attempt < SCHED_NEXT_MAX_ATTEMPTS; ++attempt) {
-    //spinlock_lock(&tasks_lock);  // Защитим `next_task_index`
+    // spinlock_lock(&tasks_lock);  // Защитим `next_task_index`
 
     for (size_t i = 0; i < SCHED_THREADS_LIMIT; ++i) {
       struct task* task = NULL;
       for (size_t j = 0; j < SCHED_PRIORITY_LEVELS; j++) {
-          task = pop(&tasks[j]);
-          if (task == NULL) {
-            continue;
-          }
-          if (!spinlock_try_lock(&task->lock)) {
-            push(&tasks[j], task);
-            continue;
-          }
-          if (task->thread != NULL && task->state == UTHREAD_RUNNABLE) {
-            //spinlock_unlock(&tasks_lock);
-            return task;
-          }
+        task = pop(&tasks[j]);
+        if (task == NULL) {
+          continue;
+        }
+        if (!spinlock_try_lock(&task->lock)) {
+          push(&tasks[j], task);
+          continue;
+        }
+        if (task->thread != NULL && task->state == UTHREAD_RUNNABLE) {
+          // spinlock_unlock(&tasks_lock);
+          return task;
+        }
         spinlock_unlock(&task->lock);
       }
 
@@ -298,12 +305,9 @@ struct task* sched_acquire_next() {
       // Планирование round-robin
       next_task_index = (next_task_index + 1) % SCHED_THREADS_LIMIT;
        */
-
-
-
     }
 
-    //spinlock_unlock(&tasks_lock);
+    // spinlock_unlock(&tasks_lock);
     SPINLOOP(2 * attempt);
   }
 
@@ -315,15 +319,17 @@ void sched_release(struct task* task) {
   if (task->state == UTHREAD_FINISHED) {
     // Отправляем задачу на кладбище, а могли бы
     // еще, например, разблокировать зависимые задачи.
-    task->state = SCHED_PRIORITY_LEVELS - 1;
+    task->priority = SCHED_PRIORITY_LEVELS - 1;
     uthread_reset(task->thread);
     task->state = UTHREAD_ZOMBIE;
+    atomic_fetch_add(&good_workers_cnt, -1);
   } else if (task->state == UTHREAD_RUNNING) {
     task->state = UTHREAD_RUNNABLE;
     int success = push(&tasks[task->priority], task);
     assert(success && "Ready queue is full");
-  } else /* if (task->state == UTHREAD_BLOCKED) */ {
-    assert(false && "Not implemented");
+  } else {
+    assert(task->state == UTHREAD_BLOCKED);
+    // assert(false && "Not implemented");
   }
   spinlock_unlock(&task->lock);
 }
@@ -337,11 +343,11 @@ void sched_finish(struct task* task) {
 // TODO: add here  (in shed_switch) something with feedback
 
 void task_yield(struct task* caller) {
-  //caller->state = YIELDED;
+  // caller->state = YIELDED;
   if (caller->priority > 0) {
-      caller->priority--;
+    caller->priority--;
   }
-  //push(&tasks[caller->priority], caller); //no-no-no mr RUINA
+  // push(&tasks[caller->priority], caller); //no-no-no mr RUINA
 
   sched_switch_to_scheduler(caller);
 }
@@ -394,9 +400,10 @@ task_t sched_submit(void (*entry)(), void* argument) {
   for (size_t attempt = 0; attempt < SCHED_NEXT_MAX_ATTEMPTS; ++attempt) {
     task_t handle = sched_try_submit(entry, argument);
     if (handle.task != NULL) {
-      int success = push(&tasks[SCHED_PRIORITY_LEVELS-1], handle.task);
-      //printf("ADDED A TASK TO QUEUE!\n");
+      int success = push(&tasks[SCHED_PRIORITY_LEVELS - 1], handle.task);
+      // printf("ADDED A TASK TO QUEUE!\n");
       assert(success && "Ready queue is full");
+      atomic_fetch_add(&good_workers_cnt, 1);
       return handle;
     }
     SPINLOOP(2 * attempt);
@@ -441,6 +448,7 @@ void sched_print_statistics() {
     printf("   |- steps     %zu\n", worker->statistics.steps);
     printf("   |- finished  %zu\n", worker->statistics.finished);
   }
+  printf("make sure that fiber cnt is 0 -> %ld <- supposed to be zero\n", good_workers_cnt);
 }
 
 void sched_destroy() {
@@ -452,4 +460,16 @@ void sched_destroy() {
     }
     spinlock_unlock(&task->lock);
   }
+}
+
+void sched_park(struct task* task) {
+  task->state = UTHREAD_BLOCKED;
+}
+
+void sched_wake(struct task* task) {
+  spinlock_lock(&task->lock);
+  task->state = UTHREAD_RUNNABLE;
+  int success = push(&tasks[task->priority], task);
+  assert(success && "Ready queue is full");
+  spinlock_unlock(&task->lock);
 }

@@ -15,7 +15,7 @@ CFLAGS   += -fno-omit-frame-pointer
 CFLAGS   += $(OPTIMIZATION_LEVEL)
 CFLAGS   += $(SANITIZERS)
 
-LDFLAGS   = $(CFLAGS)
+LDFLAGS   = $(CFLAGS) -luring
 
 SRCS     := $(shell find source -iname '*.c') $(shell find source -iname '*.S')
 

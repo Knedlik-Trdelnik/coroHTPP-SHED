@@ -16,3 +16,7 @@ void sched_wait();
 void sched_print_statistics();
 
 void sched_destroy();
+
+void sched_switch_to_scheduler(struct task* task);
+void sched_park(struct task* task);
+void sched_wake(struct task* task);
